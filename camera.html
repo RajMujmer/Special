@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Camera</title>
+<style>
+body{margin:0;background:#000;color:#fff;font-family:sans-serif;text-align:center}
+video{width:100%;max-height:50vh;background:#111}
+button{padding:12px 18px;margin:6px;font-size:16px;border:0;border-radius:8px}
+#black{display:none;position:fixed;inset:0;background:#000;color:#333;
+  align-items:center;justify-content:center;font-size:16px;z-index:9}
+</style></head>
+<body>
+<video id="v" autoplay muted playsinline></video>
+<div id="st">Ready</div>
+<button onclick="goLive()">Go Live</button>
+<button onclick="switchCam()">Switch Camera</button>
+<button onclick="resetSecret()">Reset Secret</button>
+<div id="black" onclick="black.style.display='none'">Sleeping (tap to peek)</div>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+// ===== LOW-DATA SETTINGS (yahan badal sakte ho) =====
+const WIDTH = 640, HEIGHT = 480;   // 480p
+const FPS   = 15;                  // frames per second
+const AUDIO = false;               // audio chahiye to true
+const KBPS  = 500;                 // max video bitrate (kbps)
+// ====================================================
+
+const CAM = new URLSearchParams(location.search).get('id') || 'cam1';
+let facing = 'environment', stream = null, peer = null, viewers = {}, cycleT = null, bat = null, tries = 0;
+
+async function sha(s){
+  const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2,'0')).join('');
+}
+let SECRET = localStorage.getItem('sec');
+if(!SECRET){
+  SECRET = prompt('Secret code (kam se kam 12 akshar, random)');
+  if(SECRET) localStorage.setItem('sec', SECRET);
+}
+function resetSecret(){ localStorage.removeItem('sec'); location.reload(); }
+
+const camOn = () => !!stream;
+const constraints = () => ({
+  video:{facingMode:{ideal:facing}, width:{ideal:WIDTH}, height:{ideal:HEIGHT}, frameRate:{ideal:FPS, max:FPS}},
+  audio:AUDIO
+});
+
+async function startCam(){
+  if(stream) return;
+  stream = await navigator.mediaDevices.getUserMedia(constraints());
+  v.srcObject = stream;
+  black.style.display = 'none';
+  Object.values(viewers).forEach(callViewer);
+  report();
+}
+
+function stopCam(){
+  Object.values(viewers).forEach(x => { if(x.call){ x.call.close(); x.call = null; } });
+  if(stream){ stream.getTracks().forEach(t => t.stop()); stream = null; }
+  v.srcObject = null;
+  black.style.display = 'flex';
+  report();
+}
+
+function limitBitrate(call, kbps){
+  const apply = () => call.peerConnection.getSenders().forEach(s => {
+    if(s.track && s.track.kind === 'video'){
+      const p = s.getParameters();
+      if(!p.encodings || !p.encodings.length) p.encodings = [{}];
+      p.encodings[0].maxBitrate = kbps * 1000;
+      s.setParameters(p).catch(() => {});
+    }
+  });
+  try{ apply(); }catch(e){}
+  setTimeout(() => { try{ apply(); }catch(e){} }, 1500);   // negotiation ke baad dobara
+}
+
+function callViewer(x){
+  if(!stream || !x.conn.open) return;
+  x.call = peer.call(x.conn.peer, stream);
+  limitBitrate(x.call, KBPS);
+}
+
+function report(){
+  const info = {cam:camOn(), facing,
+    bat: bat ? Math.round(bat.level*100) : null,
+    chg: bat ? bat.charging : null};
+  Object.values(viewers).forEach(x => x.conn.open && x.conn.send(info));
+  st.textContent = (camOn() ? 'LIVE' : 'CAMERA OFF') + ' as ' + CAM;
+}
+
+function setCycle(on, off){
+  clearTimeout(cycleT);
+  if(!on) return;
+  const step = async (isOn) => {
+    if(isOn){ try{ await startCam(); }catch(e){ st.textContent = 'Cam error: ' + e.name; } }
+    else stopCam();
+    cycleT = setTimeout(() => step(!isOn), (isOn ? on : off) * 60000);
+  };
+  step(true);
+}
+
+async function handle(m){
+  try{
+    if(m.cmd === 'on'){ clearTimeout(cycleT); await startCam(); }
+    else if(m.cmd === 'off'){ clearTimeout(cycleT); stopCam(); }
+    else if(m.cmd === 'cycle'){ setCycle(m.on, m.off); }
+    else if(m.cmd === 'switch'){ await switchCam(); }
+  }catch(e){ st.textContent = 'Error: ' + e.name; }
+}
+
+async function goLive(){
+  if(!SECRET) return st.textContent = 'Secret chahiye, page reload karo';
+  try{ await startCam(); }catch(e){ return st.textContent = 'Permission error'; }
+  keepAwake();
+  document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && keepAwake());
+  if(navigator.getBattery) navigator.getBattery().then(b => {
+    bat = b; b.onlevelchange = report; b.onchargingchange = report; report();
+  });
+
+  const PID   = 'c' + (await sha('id|' + SECRET + '|' + CAM)).slice(0,40);
+  const TOKEN = await sha('auth|' + SECRET);
+
+  peer = new Peer(PID);
+  peer.on('open', report);
+  peer.on('disconnected', () => peer.reconnect());
+  peer.on('error', e => st.textContent = 'Error: ' + e.type);
+
+  peer.on('connection', c => {
+    let ok = false;
+    const x = {conn:c, call:null};
+    c.on('data', m => {
+      if(!ok){
+        if(m && m.auth === TOKEN){
+          ok = true; viewers[c.peer] = x;
+          if(c.open) { callViewer(x); report(); }
+        } else {
+          if(++tries > 5) st.textContent = 'Warning: galat attempts';
+          c.close();
+        }
+        return;
+      }
+      handle(m);
+    });
+    c.on('close', () => delete viewers[c.peer]);
+  });
+}
+
+async function keepAwake(){ try{ await navigator.wakeLock.request('screen'); }catch(e){} }
+
+async function switchCam(){
+  facing = facing === 'environment' ? 'user' : 'environment';
+  if(!stream) return report();
+  const old = stream;
+  stream = await navigator.mediaDevices.getUserMedia(constraints());
+  v.srcObject = stream;
+  Object.values(viewers).forEach(x => x.call && x.call.peerConnection.getSenders().forEach(s => {
+    const t = s.track && stream.getTracks().find(y => y.kind === s.track.kind);
+    if(t) s.replaceTrack(t);
+  }));
+  old.getTracks().forEach(t => t.stop());
+  report();
+}
+</script>
+</body></html>

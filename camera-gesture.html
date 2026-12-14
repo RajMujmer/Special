@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<title>Camera (Motion)</title>
+<style>
+body{margin:0;background:#000;color:#fff;font-family:sans-serif;text-align:center}
+video{width:100%;max-height:45vh;background:#111}
+button{padding:12px 16px;margin:5px;font-size:16px;border:0;border-radius:8px}
+#black{display:none;position:fixed;inset:0;background:#000;color:#333;
+  align-items:center;justify-content:center;font-size:16px;z-index:9;padding:20px}
+</style></head>
+<body>
+<video id="v" autoplay muted playsinline></video>
+<div id="st">Ready</div>
+<div id="msg" style="font-size:13px;text-align:left;padding:6px 12px;color:#9f9;white-space:pre-wrap"></div>
+<button onclick="goLive()">Start</button>
+<button onclick="switchCam()">Switch Camera</button>
+<button onclick="resetSecret()">Reset Secret</button>
+<div id="black" onclick="black.style.display='none'"></div>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+// ===== SETTINGS =====
+const KBPS = 500;                                   // live stream max bitrate
+const PROFILE = {live:{w:640,h:480,fps:15}, watch:{w:480,h:360,fps:8}};
+const AUDIO = false;
+// ====================
+
+const CAM = new URLSearchParams(location.search).get('id') || 'cam1';
+let mode='off', facing='environment', stream=null, peer=null, viewers={}, cycleT=null, bat=null;
+let tickT=null, prev=null, warm=0, level=0, lastAlert=0, lastMotion=0, streamUntil=0;
+let clipRec=null, clipChunks=[], clipStart=0, clipQ=[], evQ=[], lastArmed=null, lastRep=0, tries=0;
+
+let cfg = {motion:true, sens:6, area:2, cool:20, post:8, auto:true, sched:false, from:'22:00', to:'06:00'};
+try{ Object.assign(cfg, JSON.parse(localStorage.getItem('cfg')||'{}')); }catch(e){}
+
+async function sha(s){
+  const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2,'0')).join('');
+}
+let SECRET = localStorage.getItem('sec');
+if(!SECRET){ SECRET = prompt('Secret code (kam se kam 12 akshar, random)'); if(SECRET) localStorage.setItem('sec', SECRET); }
+function resetSecret(){ localStorage.removeItem('sec'); location.reload(); }
+
+const cv = document.createElement('canvas'); cv.width = 64; cv.height = 48;
+const cx = cv.getContext('2d', {willReadFrequently:true});
+const sc = document.createElement('canvas'); sc.width = 320; sc.height = 240;
+const sx = sc.getContext('2d');
+
+// ---------- schedule / armed ----------
+function mins(t){ const [h,m] = (t||'0:0').split(':').map(Number); return h*60 + (m||0); }
+function isArmed(){
+  if(!cfg.motion || mode==='off') return false;
+  if(!cfg.sched) return true;
+  const n = new Date(), now = n.getHours()*60 + n.getMinutes(), a = mins(cfg.from), b = mins(cfg.to);
+  return a <= b ? (now >= a && now < b) : (now >= a || now < b);
+}
+
+// ---------- camera ----------
+async function openCam(){
+  const p = PROFILE[mode];
+  const vid = f => ({facingMode:f, width:{ideal:p.w}, height:{ideal:p.h}, frameRate:{ideal:p.fps}});
+  // pehle exact facing, phir ideal, phir sirf facing (front camera har resolution/fps nahi deta)
+  const attempts = [vid({exact:facing}), vid({ideal:facing}), {facingMode:facing}];
+  try{                                       // label se front/back camera dhundho (last fallback)
+    const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+    const re = facing === 'user' ? /front|user|selfie/i : /back|rear|environment/i;
+    const d = devs.find(x => re.test(x.label));
+    if(d) attempts.push({deviceId:{exact:d.deviceId}});
+  }catch(e){}
+  let lastErr = null;
+  for(const t of attempts){
+    try{ stream = await navigator.mediaDevices.getUserMedia({video:t, audio:AUDIO}); break; }
+    catch(e){ lastErr = e; }
+  }
+  if(!stream){ camErr = lastErr ? lastErr.name : 'unknown'; throw lastErr; }
+  v.srcObject = stream;
+  prev = null; warm = 0;
+  clearInterval(tickT); tickT = setInterval(tick, 500);
+}
+function stopTracks(){
+  clearInterval(tickT);
+  if(clipRec && clipRec.state !== 'inactive') clipRec.stop();
+  if(stream){ stream.getTracks().forEach(t => t.stop()); stream = null; }
+  v.srcObject = null;
+}
+function closeCalls(){ Object.values(viewers).forEach(x => { if(x.call){ x.call.close(); x.call = null; } }); }
+
+async function applyMode(m){
+  clearTimeout(cycleT);
+  await setMode(m);
+}
+let camErr = '';
+const VER = 'v4', lines = [];
+function note(t){ lines.unshift(new Date().toLocaleTimeString() + ' ' + t); lines.length = Math.min(lines.length, 6); msg.textContent = lines.join('\n'); }
+async function setMode(m){
+  closeCalls(); stopTracks(); mode = m;
+  localStorage.setItem('mode', m);
+  if(m !== 'off'){
+    await new Promise(r => setTimeout(r, 500));   // purana camera poori tarah free hone do
+    try{ await openCam(); }catch(e){ st.textContent = 'Cam error: ' + e.name; note('Camera error: ' + e.name); mode = 'off'; }
+  }
+  black.style.display = mode === 'live' ? 'none' : 'flex';
+  black.textContent = mode === 'watch' ? 'Watching... (tap to peek)' : 'Sleeping (tap to peek)';
+  if(mode === 'off') st.textContent = CAM + ' | CAMERA OFF (page online, camera band)';
+  updateStream(); report();
+}
+
+// ---------- streaming to viewer ----------
+function shouldStream(){ return stream && (mode==='live' || (mode==='watch' && cfg.auto && Date.now() < streamUntil)); }
+function updateStream(){
+  const want = shouldStream();
+  Object.values(viewers).forEach(x => {
+    if(want && !x.call && x.conn.open){
+      const c = x.call = peer.call(x.conn.peer, stream);
+      c.on('close', () => { if(x.call === c) x.call = null; });
+      limitBitrate(c, KBPS);
+    }
+    if(!want && x.call){ x.call.close(); x.call = null; }
+  });
+}
+function limitBitrate(call, kbps){
+  const apply = () => call.peerConnection.getSenders().forEach(s => {
+    if(s.track && s.track.kind === 'video'){
+      const p = s.getParameters();
+      if(!p.encodings || !p.encodings.length) p.encodings = [{}];
+      p.encodings[0].maxBitrate = kbps * 1000;
+      s.setParameters(p).catch(() => {});
+    }
+  });
+  try{ apply(); }catch(e){}
+  setTimeout(() => { try{ apply(); }catch(e){} }, 1500);
+}
+
+// ---------- motion detection ----------
+function tick(){
+  const now = Date.now();
+  if(stream && v.readyState >= 2) detect(now);
+  if(clipRec && clipRec.state === 'recording' && (now - lastMotion > cfg.post*1000 || now - clipStart > 60000)) clipRec.stop();
+  updateStream();
+  const a = isArmed();
+  if(a !== lastArmed || now - lastRep > 15000){ lastArmed = a; lastRep = now; report(); }
+  st.textContent = `${CAM} | ${mode.toUpperCase()} | ${a ? 'ARMED' : 'not armed'} | motion ${level.toFixed(1)}%`;
+}
+function detect(now){
+  cx.drawImage(v, 0, 0, 64, 48);
+  const d = cx.getImageData(0, 0, 64, 48).data, g = new Uint8Array(3072);
+  for(let i=0, j=0; i<d.length; i+=4, j++) g[j] = (d[i]*77 + d[i+1]*150 + d[i+2]*29) >> 8;
+  if(prev && warm > 3){
+    const th = Math.max(8, 42 - cfg.sens*3.5);
+    let n = 0;
+    for(let j=0; j<3072; j++) if(Math.abs(g[j]-prev[j]) > th) n++;
+    level = n / 3072 * 100;
+    if(isArmed() && level >= cfg.area && level < 60) onMotion(level, now);  // 60%+ = light change, ignore
+  }
+  prev = g; warm++;
+}
+function onMotion(lv, now){
+  lastMotion = now;
+  if(now - lastAlert > cfg.cool*1000){
+    lastAlert = now;
+    sx.drawImage(v, 0, 0, 320, 240);
+    bcast({ev:'motion', ts:now, level:Math.round(lv*10)/10, snap:sc.toDataURL('image/jpeg', 0.6)}, true);
+  }
+  startClip();
+  streamUntil = now + (cfg.post + 15)*1000;
+}
+
+// ---------- clips ----------
+function startClip(){
+  if(!stream || clipRec) return;
+  const mime = ['video/webm;codecs=vp8','video/webm','video/mp4'].find(t => MediaRecorder.isTypeSupported(t)) || '';
+  clipChunks = []; clipStart = Date.now();
+  const rec = clipRec = new MediaRecorder(stream, mime ? {mimeType:mime, videoBitsPerSecond:400000} : {});
+  const ts = clipStart;
+  rec.ondataavailable = e => e.data.size && clipChunks.push(e.data);
+  rec.onstop = () => {
+    clipRec = null;
+    const blob = new Blob(clipChunks, {type: rec.mimeType || mime});
+    if(blob.size){ clipQ.push({blob, ts, mime: rec.mimeType || mime}); while(clipQ.length > 5) clipQ.shift(); flush(); }
+  };
+  rec.start(1000);
+}
+async function flush(){
+  const vs = Object.values(viewers).filter(x => x.conn.open);
+  if(!vs.length) return;
+  while(evQ.length){ const m = evQ.shift(); vs.forEach(x => x.conn.send(m)); }
+  while(clipQ.length){
+    const it = clipQ.shift(), ab = await it.blob.arrayBuffer();
+    vs.forEach(x => x.conn.send({clip:1, ts:it.ts, mime:it.mime, data:ab}));
+  }
+}
+function bcast(m, queueIfNone){
+  const vs = Object.values(viewers).filter(x => x.conn.open);
+  if(vs.length) vs.forEach(x => x.conn.send(m));
+  else if(queueIfNone){ evQ.push(m); while(evQ.length > 20) evQ.shift(); }
+}
+
+// ---------- reporting / commands ----------
+function report(){
+  bcast({ver:VER, cam:!!stream, mode, facing, armed:isArmed(), cfg,
+    bat: bat ? Math.round(bat.level*100) : null, chg: bat ? bat.charging : null});
+}
+function clamp(n, a, b, d){ n = Number(n); return isFinite(n) ? Math.min(b, Math.max(a, n)) : d; }
+function setCfg(c){
+  cfg.motion = !!c.motion; cfg.auto = !!c.auto; cfg.sched = !!c.sched;
+  cfg.sens = clamp(c.sens, 1, 10, 6); cfg.area = clamp(c.area, 0.5, 30, 2);
+  cfg.cool = clamp(c.cool, 5, 600, 20); cfg.post = clamp(c.post, 3, 50, 8);
+  if(/^\d{1,2}:\d{2}$/.test(c.from)) cfg.from = c.from;
+  if(/^\d{1,2}:\d{2}$/.test(c.to)) cfg.to = c.to;
+  localStorage.setItem('cfg', JSON.stringify(cfg));
+}
+function setCycle(on, off){
+  clearTimeout(cycleT);
+  if(!on) return;
+  const base = mode === 'off' ? 'live' : mode;
+  const step = async (isOn) => {
+    await setMode(isOn ? base : 'off');
+    cycleT = setTimeout(() => step(!isOn), (isOn ? on : off) * 60000);
+  };
+  step(true);
+}
+async function handle(m){
+  note('cmd: ' + m.cmd + (m.mode ? ' ' + m.mode : ''));
+  let ok = true, err = '';
+  try{
+    if(m.cmd === 'on') await applyMode('live');
+    else if(m.cmd === 'off') await applyMode('off');
+    else if(m.cmd === 'mode' && (PROFILE[m.mode] || m.mode === 'off')) await applyMode(m.mode);
+    else if(m.cmd === 'cfg' && m.cfg){ setCfg(m.cfg); report(); }
+    else if(m.cmd === 'cycle') setCycle(Number(m.on), Number(m.off));
+    else if(m.cmd === 'switch'){ ok = await switchCam(); err = camErr; }
+    else { ok = false; err = 'unknown command'; }
+    const want = m.cmd === 'on' ? 'live' : (m.cmd === 'mode' ? m.mode : null);
+    if(want && want !== 'off' && mode === 'off'){ ok = false; err = camErr; }
+  }catch(e){ ok = false; err = e.name || String(e); }
+  if(!ok) note('FAIL ' + m.cmd + ': ' + err);
+  bcast({ack:m.cmd, ok, err, mode, facing});
+}
+async function switchCam(){
+  const old = facing, m = mode;
+  facing = facing === 'environment' ? 'user' : 'environment';
+  if(m === 'off'){ report(); note('Camera OFF hai, switch agli baar ON par lagega'); return true; }
+  await setMode(m);
+  if(mode === 'off'){                      // naya camera nahi khula, purane par wapas
+    const e = camErr;
+    facing = old; await setMode(m);
+    note('Switch fail (' + e + '), purane camera par wapas');
+    camErr = e; return false;
+  }
+  note('Ab camera: ' + (facing === 'user' ? 'FRONT' : 'BACK'));
+  return true;
+}
+
+// ---------- start ----------
+async function keepAwake(){ try{ await navigator.wakeLock.request('screen'); }catch(e){} }
+async function goLive(){
+  if(!SECRET) return st.textContent = 'Secret chahiye, page reload karo';
+  if(peer) return;
+  const saved = localStorage.getItem('mode');
+  await setMode(saved && saved !== 'off' ? saved : 'live');
+  if(mode === 'off') return;
+  keepAwake();
+  document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && keepAwake());
+  if(navigator.getBattery) navigator.getBattery().then(b => { bat = b; b.onlevelchange = report; b.onchargingchange = report; });
+
+  const PID = 'c' + (await sha('id|' + SECRET + '|' + CAM)).slice(0,40);
+  const TOKEN = await sha('auth|' + SECRET);
+  peer = new Peer(PID);
+  peer.on('open', report);
+  peer.on('disconnected', () => peer.reconnect());
+  peer.on('error', e => st.textContent = 'Error: ' + e.type);
+  peer.on('connection', c => {
+    let ok = false;
+    const x = {conn:c, call:null};
+    c.on('data', m => {
+      if(!ok){
+        if(m && m.auth === TOKEN){
+          ok = true; viewers[c.peer] = x;
+          report(); updateStream(); flush();
+        } else { if(++tries > 5) st.textContent = 'Warning: galat attempts'; c.close(); }
+        return;
+      }
+      handle(m);
+    });
+    c.on('close', () => delete viewers[c.peer]);
+  });
+}
+</script>
+</body></html>
